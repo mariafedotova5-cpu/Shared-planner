@@ -1,0 +1,198 @@
+import { HashRouter, Routes, Route, Navigate, NavLink } from 'react-router-dom';
+import { useEffect, useState } from 'react';
+import { Home, List, Calendar, Star, User, CheckCircle, LogOut } from 'lucide-react';
+import { AuthProvider, useAuth, LoginPage, SignupPage, ForgotPage } from './auth';
+import { useWorkspace, OnboardingGuard, InviteButton, InvitePage } from './workspace';
+import { useTasksRealtime, QuickAdd, TaskItem, TaskModal, CalendarView } from './tasks';
+import { fetchLists, downloadICS, Task, TaskList } from './lib';
+
+const nav = [
+  { to: '/', label: 'Сегодня', icon: Home, end: true },
+  { to: '/all', label: 'Все', icon: List },
+  { to: '/calendar', label: 'Календарь', icon: Calendar },
+  { to: '/important', label: 'Важное', icon: Star },
+  { to: '/assigned', label: 'Мне', icon: User },
+  { to: '/completed', label: 'Готово', icon: CheckCircle }
+];
+
+function useLists(wsId: string|undefined) {
+  const [lists, setLists] = useState<TaskList[]>([]);
+  useEffect(() => { if (wsId) fetchLists(wsId).then(setLists); }, [wsId]);
+  return { lists };
+}
+
+function Layout({ children }: { children: React.ReactNode }) {
+  const { session, signOut } = useAuth();
+  const { workspace, members } = useWorkspace(session?.user.id);
+
+  return (
+    <div className="min-h-screen bg-neutral-50 dark:bg-neutral-950 text-neutral-900 dark:text-neutral-100">
+      <aside className="hidden md:flex fixed left-0 top-0 bottom-0 w-60 flex-col border-r border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 p-4">
+        <div className="mb-6">
+          <div className="text-lg font-semibold">Shared Planner</div>
+          <div className="text-xs text-neutral-500 mt-1">{workspace?.name}</div>
+        </div>
+        <nav className="space-y-1 flex-1">
+          {nav.map(n => (
+            <NavLink key={n.to} to={n.to} end={(n as any).end}
+                     className={({isActive}) => `flex items-center gap-2 px-3 py-2 rounded-xl text-sm ${isActive?'bg-blue-500 text-white':'hover:bg-neutral-100 dark:hover:bg-neutral-800'}`}>
+              <n.icon size={16}/>{n.label}
+            </NavLink>
+          ))}
+        </nav>
+        <div className="pt-4 border-t space-y-2">
+          <div className="flex gap-1">
+            {members.map(m => (
+              <div key={m.id} className="w-8 h-8 rounded-full bg-blue-500 text-white text-xs flex items-center justify-center font-semibold">
+                {m.display_name.slice(0,1).toUpperCase()}
+              </div>
+            ))}
+          </div>
+          {workspace && members.length < 2 && <InviteButton workspaceId={workspace.id}/>}
+          <button onClick={signOut} className="text-xs text-neutral-500 flex items-center gap-1">
+            <LogOut size={12}/>Выйти
+          </button>
+        </div>
+      </aside>
+
+      <header className="md:pl-60 sticky top-0 z-30 bg-white/80 dark:bg-neutral-900/80 backdrop-blur border-b border-neutral-200 dark:border-neutral-800 px-4 py-2">
+        <div className="text-sm text-neutral-500">
+          {new Date().toLocaleDateString('ru-RU',{weekday:'long',day:'numeric',month:'long'})}
+        </div>
+      </header>
+
+      <main className="md:pl-60 pb-20 md:pb-4 p-4">{children}</main>
+
+      <nav className="md:hidden fixed bottom-0 left-0 right-0 bg-white/95 dark:bg-neutral-900/95 backdrop-blur border-t border-neutral-200 dark:border-neutral-800 flex justify-around p-1">
+        {nav.slice(0,5).map(n => (
+          <NavLink key={n.to} to={n.to} end={(n as any).end}
+                   className={({isActive}) => `flex flex-col items-center py-1 px-2 rounded-lg text-[10px] ${isActive?'text-blue-500':'text-neutral-500'}`}>
+            <n.icon size={18}/>{n.label}
+          </NavLink>
+        ))}
+      </nav>
+    </div>
+  );
+}
+
+function HomePage() {
+  const { session } = useAuth();
+  const { workspace, members, loading: wsLoading } = useWorkspace(session?.user.id);
+  const { tasks } = useTasksRealtime(workspace?.id);
+  const { lists } = useLists(workspace?.id);
+  const [open, setOpen] = useState<Task|null>(null);
+  if (wsLoading) return <div className="p-6 text-neutral-500">Загрузка…</div>;
+  if (!workspace) return <OnboardingGuard/>;
+  const uid = session!.user.id;
+  const today = new Date().toISOString().slice(0,10);
+  const todayTasks = tasks.filter(t => t.due_date === today && t.status === 'active');
+  const overdue = tasks.filter(t => t.due_date && t.due_date < today && t.status === 'active');
+  const activeCount = tasks.filter(t => t.status === 'active').length;
+
+  return (
+    <div className="max-w-2xl mx-auto space-y-4">
+      <div>
+        <h1 className="text-2xl font-semibold">Привет 👋</h1>
+        <p className="text-sm text-neutral-500">
+          {new Date().toLocaleDateString('ru-RU',{weekday:'long',day:'numeric',month:'long'})} · Активных: {activeCount}
+        </p>
+      </div>
+      <QuickAdd wsId={workspace.id} userId={uid} lists={lists} />
+      {overdue.length > 0 && (
+        <section>
+          <h2 className="text-sm font-medium text-red-500 mb-2">Просрочено</h2>
+          <div className="space-y-2">
+            {overdue.map(t => <TaskItem key={t.id} task={t} userId={uid} members={members} onOpen={setOpen}/>)}
+          </div>
+        </section>
+      )}
+      <section>
+        <h2 className="text-sm font-medium text-neutral-500 mb-2">Сегодня</h2>
+        {todayTasks.length === 0
+          ? <p className="text-sm text-neutral-500">На сегодня задач нет 🎉</p>
+          : <div className="space-y-2">
+              {todayTasks.map(t => <TaskItem key={t.id} task={t} userId={uid} members={members} onOpen={setOpen}/>)}
+            </div>}
+      </section>
+      {open && <TaskModal task={open} onClose={()=>setOpen(null)} userId={uid} members={members} lists={lists}/>}
+    </div>
+  );
+}
+
+function ListPage({ filter }: { filter: 'all'|'important'|'assigned'|'completed' }) {
+  const { session } = useAuth();
+  const { workspace, members } = useWorkspace(session?.user.id);
+  const { tasks } = useTasksRealtime(workspace?.id);
+  const { lists } = useLists(workspace?.id);
+  const [open, setOpen] = useState<Task|null>(null);
+  if (!workspace) return null;
+  const uid = session!.user.id;
+  const filtered = tasks.filter(t => {
+    if (filter === 'all') return t.status === 'active';
+    if (filter === 'important') return t.status === 'active' && t.priority >= 2;
+    if (filter === 'assigned') return t.status === 'active' && t.assigned_to.includes(uid);
+    if (filter === 'completed') return t.status === 'completed';
+    return true;
+  });
+  return (
+    <div className="max-w-2xl mx-auto space-y-2">
+      {filtered.length === 0 && <p className="text-sm text-neutral-500 text-center py-8">Пусто</p>}
+      {filtered.map(t => <TaskItem key={t.id} task={t} userId={uid} members={members} onOpen={setOpen}/>)}
+      {open && <TaskModal task={open} onClose={()=>setOpen(null)} userId={uid} members={members} lists={lists}/>}
+    </div>
+  );
+}
+
+function CalendarPage() {
+  const { session } = useAuth();
+  const { workspace } = useWorkspace(session?.user.id);
+  const { tasks } = useTasksRealtime(workspace?.id);
+  const { lists } = useLists(workspace?.id);
+  if (!workspace) return null;
+  return (
+    <div className="max-w-4xl mx-auto">
+      <div className="mb-3">
+        <button onClick={()=>downloadICS(tasks)} className="text-sm px-3 py-1.5 rounded-lg border">
+          Экспорт в ICS
+        </button>
+      </div>
+      <CalendarView tasks={tasks} lists={lists} />
+    </div>
+  );
+}
+
+function Protected({ children }: { children: React.ReactNode }) {
+  const { session, loading } = useAuth();
+  if (loading) return <div className="p-8 text-center">Загрузка…</div>;
+  if (!session) return <Navigate to="/login" replace/>;
+  return <>{children}</>;
+}
+
+export default function App() {
+  return (
+    <HashRouter>
+      <AuthProvider>
+        <Routes>
+          <Route path="/login" element={<LoginPage/>}/>
+          <Route path="/signup" element={<SignupPage/>}/>
+          <Route path="/forgot" element={<ForgotPage/>}/>
+          <Route path="/invite/:token" element={<InvitePage/>}/>
+          <Route path="/*" element={
+            <Protected>
+              <Layout>
+                <Routes>
+                  <Route path="/" element={<HomePage/>}/>
+                  <Route path="/all" element={<ListPage filter="all"/>}/>
+                  <Route path="/important" element={<ListPage filter="important"/>}/>
+                  <Route path="/assigned" element={<ListPage filter="assigned"/>}/>
+                  <Route path="/completed" element={<ListPage filter="completed"/>}/>
+                  <Route path="/calendar" element={<CalendarPage/>}/>
+                </Routes>
+              </Layout>
+            </Protected>
+          }/>
+        </Routes>
+      </AuthProvider>
+    </HashRouter>
+  );
+}

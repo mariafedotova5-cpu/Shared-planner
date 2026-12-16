@@ -1,0 +1,145 @@
+import { createClient } from '@supabase/supabase-js';
+import * as chrono from 'chrono-node';
+
+export const supabase = createClient(
+  import.meta.env.VITE_SUPABASE_URL as string,
+  import.meta.env.VITE_SUPABASE_ANON_KEY as string,
+  { auth: { persistSession: true, autoRefreshToken: true } }
+);
+
+export type Profile = { id: string; display_name: string; avatar_url: string|null; created_at: string };
+export type Workspace = { id: string; name: string; created_by: string; created_at: string };
+export type TaskList = { id: string; workspace_id: string; title: string; color: string; icon: string; created_by: string; created_at: string };
+export type Task = {
+  id: string; workspace_id: string; list_id: string|null; title: string;
+  description: string|null; due_date: string|null; due_time: string|null;
+  priority: 0|1|2|3; status: 'active'|'completed';
+  assigned_to: string[]; created_by: string;
+  completed_by: string|null; completed_at: string|null;
+  recurrence_rule: string|null; created_at: string; updated_at: string;
+};
+export type Comment = { id: string; task_id: string; user_id: string; content: string; created_at: string; updated_at: string };
+export type Notification = { id: string; user_id: string; title: string; body: string|null; is_read: boolean; created_at: string; task_id: string|null };
+
+export async function fetchLists(wsId: string): Promise<TaskList[]> {
+  const { data } = await supabase.from('task_lists').select('*').eq('workspace_id', wsId).order('created_at');
+  return data ?? [];
+}
+export async function createList(wsId: string, userId: string, title: string, color: string, icon = 'list') {
+  const { data, error } = await supabase.from('task_lists')
+    .insert({ workspace_id: wsId, title, color, icon, created_by: userId }).select('*').single();
+  if (error) throw error;
+  return data as TaskList;
+}
+export async function deleteList(id: string) {
+  const { error } = await supabase.from('task_lists').delete().eq('id', id);
+  if (error) throw error;
+}
+
+export async function fetchTasks(wsId: string): Promise<Task[]> {
+  const { data } = await supabase.from('tasks').select('*').eq('workspace_id', wsId)
+    .order('created_at', { ascending: false });
+  return data ?? [];
+}
+export async function createTask(p: Partial<Task> & { workspace_id: string; title: string; created_by: string }) {
+  const { data, error } = await supabase.from('tasks').insert(p).select('*').single();
+  if (error) throw error;
+  await supabase.from('activity_logs').insert({
+    workspace_id: p.workspace_id, task_id: (data as any).id, user_id: p.created_by,
+    action_type: 'created', metadata: {}
+  });
+  return data as Task;
+}
+export async function updateTask(id: string, patch: Partial<Task>, userId: string, wsId: string) {
+  const { data, error } = await supabase.from('tasks').update(patch).eq('id', id).select('*').single();
+  if (error) throw error;
+  await supabase.from('activity_logs').insert({
+    workspace_id: wsId, task_id: id, user_id: userId, action_type: 'updated', metadata: patch
+  });
+  return data as Task;
+}
+export async function deleteTask(id: string) {
+  const { error } = await supabase.from('tasks').delete().eq('id', id);
+  if (error) throw error;
+}
+export async function completeTask(task: Task, userId: string) {
+  const { data, error } = await supabase.from('tasks').update({
+    status: 'completed', completed_by: userId, completed_at: new Date().toISOString()
+  }).eq('id', task.id).select('*').single();
+  if (error) throw error;
+  await supabase.from('activity_logs').insert({
+    workspace_id: task.workspace_id, task_id: task.id, user_id: userId,
+    action_type: 'completed', metadata: {}
+  });
+  if (task.recurrence_rule && task.due_date) {
+    const next = nextOccurrence(task.due_date, task.recurrence_rule);
+    await supabase.from('tasks').insert({
+      workspace_id: task.workspace_id, list_id: task.list_id,
+      title: task.title, description: task.description,
+      due_date: next, due_time: task.due_time, priority: task.priority,
+      status: 'active', assigned_to: task.assigned_to,
+      created_by: userId, recurrence_rule: task.recurrence_rule
+    });
+  }
+  return data as Task;
+}
+export async function reopenTask(id: string, userId: string, wsId: string) {
+  const { data, error } = await supabase.from('tasks').update({
+    status: 'active', completed_by: null, completed_at: null
+  }).eq('id', id).select('*').single();
+  if (error) throw error;
+  await supabase.from('activity_logs').insert({
+    workspace_id: wsId, task_id: id, user_id: userId, action_type: 'reopened', metadata: {}
+  });
+  return data as Task;
+}
+function nextOccurrence(dateStr: string, rule: string): string {
+  const d = new Date(dateStr + 'T00:00:00');
+  if (rule === 'daily') d.setDate(d.getDate() + 1);
+  else if (rule === 'weekly') d.setDate(d.getDate() + 7);
+  else if (rule === 'monthly') d.setMonth(d.getMonth() + 1);
+  else if (rule === 'yearly') d.setFullYear(d.getFullYear() + 1);
+  else if (rule.startsWith('interval:')) {
+    const n = parseInt(rule.split(':')[1], 10) || 1;
+    d.setDate(d.getDate() + n);
+  }
+  return d.toISOString().slice(0, 10);
+}
+
+export interface ParsedTask { title: string; date: string|null; time: string|null }
+export function parseSmartInput(input: string, refDate = new Date()): ParsedTask {
+  const trimmed = input.trim();
+  if (!trimmed) return { title: '', date: null, time: null };
+  const results = chrono.ru.parse(trimmed, refDate, { forwardDate: true });
+  if (!results.length) return { title: trimmed, date: null, time: null };
+  const r = results[0];
+  const d = r.start.date();
+  const date = `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
+  const time = r.start.isCertain('hour')
+    ? `${String(d.getHours()).padStart(2,'0')}:${String(d.getMinutes()).padStart(2,'0')}` : null;
+  const title = (trimmed.slice(0, r.index) + trimmed.slice(r.index + r.text.length))
+    .replace(/\s{2,}/g,' ').replace(/^[\s,.;:!?—–-]+|[\s,.;:!?—–-]+$/g,'').trim();
+  return { title: title || trimmed, date, time };
+}
+
+function icsEsc(s: string) {
+  return s.replace(/\\/g,'\\\\').replace(/\n/g,'\\n').replace(/,/g,'\\,').replace(/;/g,'\\;');
+}
+export function downloadICS(tasks: Task[]) {
+  const lines = ['BEGIN:VCALENDAR','VERSION:2.0','PRODID:-//Shared Planner//RU'];
+  const now = new Date().toISOString().replace(/[-:]/g,'').split('.')[0] + 'Z';
+  tasks.filter(t => t.due_date).forEach(t => {
+    const [y,m,d] = t.due_date!.split('-');
+    const time = t.due_time ? t.due_time.replace(/:/g,'').slice(0,6) : '090000';
+    lines.push('BEGIN:VEVENT', `UID:${t.id}@sharedplanner`, `DTSTAMP:${now}`,
+      `DTSTART:${y}${m}${d}T${time}`, `SUMMARY:${icsEsc(t.title)}`);
+    if (t.description) lines.push(`DESCRIPTION:${icsEsc(t.description)}`);
+    lines.push('END:VEVENT');
+  });
+  lines.push('END:VCALENDAR');
+  const blob = new Blob([lines.join('\r\n')], { type: 'text/calendar' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url; a.download = 'shared-planner.ics'; a.click();
+  URL.revokeObjectURL(url);
+}

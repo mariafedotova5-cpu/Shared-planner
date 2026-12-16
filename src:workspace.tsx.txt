@@ -1,0 +1,128 @@
+import { useEffect, useState } from 'react';
+import { useNavigate, useParams, Link } from 'react-router-dom';
+import { supabase, Workspace, Profile } from './lib';
+import { useAuth } from './auth';
+
+export function useWorkspace(userId: string | undefined) {
+  const [workspace, setWorkspace] = useState<Workspace|null>(null);
+  const [members, setMembers] = useState<Profile[]>([]);
+  const [loading, setLoading] = useState(true);
+
+  useEffect(() => {
+    if (!userId) { setLoading(false); return; }
+    let live = true;
+    async function load() {
+      const { data: wm } = await supabase.from('workspace_members')
+        .select('workspace_id').eq('user_id', userId!).limit(1);
+      if (!wm?.length) { if (live) { setWorkspace(null); setMembers([]); setLoading(false); } return; }
+      const wid = wm[0].workspace_id;
+      const { data: ws } = await supabase.from('workspaces').select('*').eq('id', wid).single();
+      if (!live) return;
+      setWorkspace(ws);
+      const { data: mem } = await supabase.from('workspace_members').select('user_id').eq('workspace_id', wid);
+      if (mem) {
+        const { data: profs } = await supabase.from('profiles').select('*').in('id', mem.map(m=>m.user_id));
+        if (live) setMembers(profs ?? []);
+      }
+      if (live) setLoading(false);
+    }
+    load();
+    const ch = supabase.channel('ws-members')
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'workspace_members' }, () => load())
+      .subscribe();
+    return () => { live = false; ch.unsubscribe(); };
+  }, [userId]);
+
+  return { workspace, members, loading };
+}
+
+export function OnboardingGuard() {
+  const [name, setName] = useState('Наше пространство');
+  async function create() {
+    const { error } = await supabase.rpc('create_workspace', { p_name: name });
+    if (error) { alert(error.message); return; }
+    window.location.reload();
+  }
+  return (
+    <div className="max-w-md mx-auto bg-white dark:bg-neutral-900 rounded-2xl p-6 border">
+      <h2 className="text-xl font-semibold mb-2">Создать пространство</h2>
+      <p className="text-sm text-neutral-500 mb-4">Задайте название — потом пригласите партнёра.</p>
+      <input value={name} onChange={e=>setName(e.target.value)}
+             className="w-full mb-3 px-3 py-2 rounded-xl border bg-transparent" />
+      <button onClick={create} className="w-full py-2 rounded-xl bg-blue-500 text-white">Создать</button>
+    </div>
+  );
+}
+
+export function InviteButton({ workspaceId }: { workspaceId: string }) {
+  const [url, setUrl] = useState<string|null>(null);
+  const [busy, setBusy] = useState(false);
+  async function generate() {
+    setBusy(true);
+    const token = crypto.randomUUID();
+    const buf = new TextEncoder().encode(token);
+    const hashBuf = await crypto.subtle.digest('SHA-256', buf);
+    const hashHex = Array.from(new Uint8Array(hashBuf)).map(b=>b.toString(16).padStart(2,'0')).join('');
+    const expires = new Date(Date.now() + 7*24*3600*1000).toISOString();
+    const { error } = await supabase.from('workspace_invitations').insert({
+      workspace_id: workspaceId, token_hash: hashHex, expires_at: expires
+    });
+    setBusy(false);
+    if (error) { alert('Ошибка: ' + error.message); return; }
+    setUrl(`${window.location.origin}${import.meta.env.BASE_URL}#/invite/${token}`);
+  }
+  return (
+    <div>
+      <button onClick={generate} disabled={busy}
+              className="text-sm px-3 py-1.5 rounded-lg bg-blue-500 text-white disabled:opacity-50">
+        {busy ? 'Готовим…' : 'Пригласить партнёра'}
+      </button>
+      {url && (
+        <div className="mt-2 text-xs break-all p-2 bg-neutral-100 dark:bg-neutral-800 rounded-lg">
+          <div className="font-medium mb-1">Ссылка для партнёра:</div>
+          <a href={url} className="text-blue-500">{url}</a>
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function InvitePage() {
+  const { token } = useParams();
+  const { session } = useAuth();
+  const nav = useNavigate();
+  const [err, setErr] = useState<string|null>(null);
+  const [busy, setBusy] = useState(false);
+
+  async function accept() {
+    if (!token) return;
+    setBusy(true); setErr(null);
+    const { error } = await supabase.rpc('accept_invitation', { p_token: token });
+    setBusy(false);
+    if (error) { setErr(error.message); return; }
+    nav('/', { replace: true });
+  }
+
+  if (!session) return (
+    <div className="min-h-screen flex items-center justify-center p-4">
+      <div className="max-w-sm text-center">
+        <h1 className="text-xl font-semibold mb-2">Вас приглашают</h1>
+        <p className="text-sm text-neutral-500 mb-4">Войдите или зарегистрируйтесь, затем вернитесь по ссылке.</p>
+        <Link to="/login" className="inline-block px-4 py-2 rounded-xl bg-blue-500 text-white">Войти</Link>
+      </div>
+    </div>
+  );
+
+  return (
+    <div className="min-h-screen flex items-center justify-center p-4">
+      <div className="max-w-sm text-center">
+        <h1 className="text-xl font-semibold mb-2">Принять приглашение</h1>
+        {err && <p className="text-red-500 text-sm mb-2">{err}</p>}
+        <button onClick={accept} disabled={busy}
+                className="px-4 py-2 rounded-xl bg-blue-500 text-white disabled:opacity-50">
+          {busy ? 'Присоединяемся…' : 'Присоединиться'}
+        </button>
+      </div>
+    </div>
+  );
+}

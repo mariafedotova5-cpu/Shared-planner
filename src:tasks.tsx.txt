@@ -1,0 +1,288 @@
+import { useEffect, useState, useCallback } from 'react';
+import { format } from 'date-fns';
+import { ru } from 'date-fns/locale';
+import { Check, Trash2, Calendar, Clock, Send, X, ChevronLeft, ChevronRight } from 'lucide-react';
+import {
+  supabase, fetchTasks, createTask, updateTask, deleteTask,
+  completeTask, reopenTask, parseSmartInput,
+  Task, TaskList, Profile, Comment
+} from './lib';
+
+export function useTasksRealtime(wsId: string|undefined) {
+  const [tasks, setTasks] = useState<Task[]>([]);
+  const [loading, setLoading] = useState(true);
+  const reload = useCallback(async () => {
+    if (!wsId) { setTasks([]); setLoading(false); return; }
+    try { setTasks(await fetchTasks(wsId)); } finally { setLoading(false); }
+  }, [wsId]);
+  useEffect(() => {
+    reload();
+    if (!wsId) return;
+    const ch = supabase.channel('tasks:'+wsId)
+      .on('postgres_changes',
+        { event: '*', schema: 'public', table: 'tasks', filter: `workspace_id=eq.${wsId}` },
+        () => reload())
+      .subscribe();
+    return () => { ch.unsubscribe(); };
+  }, [wsId, reload]);
+  return { tasks, loading, reload };
+}
+
+export function QuickAdd({ wsId, userId, lists }: { wsId: string; userId: string; lists: TaskList[] }) {
+  const [text, setText] = useState('');
+  const [preview, setPreview] = useState<ReturnType<typeof parseSmartInput>|null>(null);
+  const [listId, setListId] = useState<string>(lists[0]?.id ?? '');
+
+  function analyze() {
+    if (!text.trim()) return;
+    setPreview(parseSmartInput(text));
+  }
+  async function confirm() {
+    if (!preview) return;
+    await createTask({
+      workspace_id: wsId, title: preview.title,
+      due_date: preview.date, due_time: preview.time,
+      list_id: listId || null, created_by: userId, assigned_to: []
+    });
+    setText(''); setPreview(null);
+  }
+  return (
+    <div className="bg-white dark:bg-neutral-900 rounded-2xl border border-neutral-200 dark:border-neutral-800 p-3">
+      <div className="flex gap-2">
+        <input value={text} onChange={e=>setText(e.target.value)}
+               onKeyDown={e=>e.key==='Enter' && analyze()}
+               placeholder="Например: Купить молоко завтра в 18:00"
+               className="flex-1 bg-transparent outline-none px-2 py-1.5" />
+        <button onClick={analyze} className="px-3 py-1.5 rounded-xl bg-blue-500 text-white text-sm">Разобрать</button>
+      </div>
+      {preview && (
+        <div className="mt-3 pt-3 border-t border-neutral-200 dark:border-neutral-800 space-y-2">
+          <div className="text-xs text-neutral-500">Проверьте и сохраните:</div>
+          <input value={preview.title} onChange={e=>setPreview({...preview, title: e.target.value})}
+                 className="w-full px-2 py-1.5 rounded-lg border bg-transparent text-sm" />
+          <div className="grid grid-cols-2 gap-2">
+            <input type="date" value={preview.date ?? ''}
+                   onChange={e=>setPreview({...preview, date: e.target.value || null})}
+                   className="px-2 py-1.5 rounded-lg border bg-transparent text-sm" />
+            <input type="time" value={preview.time ?? ''}
+                   onChange={e=>setPreview({...preview, time: e.target.value || null})}
+                   className="px-2 py-1.5 rounded-lg border bg-transparent text-sm" />
+          </div>
+          {lists.length > 0 && (
+            <select value={listId} onChange={e=>setListId(e.target.value)}
+                    className="w-full px-2 py-1.5 rounded-lg border bg-transparent text-sm dark:bg-neutral-900">
+              {lists.map(l => <option key={l.id} value={l.id}>{l.title}</option>)}
+            </select>
+          )}
+          <div className="flex gap-2">
+            <button onClick={confirm} className="flex-1 py-1.5 rounded-lg bg-blue-500 text-white text-sm">Сохранить</button>
+            <button onClick={()=>setPreview(null)} className="px-3 py-1.5 rounded-lg border text-sm">Отмена</button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function TaskItem({ task, userId, members, onOpen }: {
+  task: Task; userId: string; members: Profile[]; onOpen: (t: Task) => void;
+}) {
+  const [busy, setBusy] = useState(false);
+  const done = task.status === 'completed';
+  const completedBy = members.find(m => m.id === task.completed_by);
+
+  async function toggle(e: React.MouseEvent) {
+    e.stopPropagation(); setBusy(true);
+    try { done ? await reopenTask(task.id, userId, task.workspace_id) : await completeTask(task, userId); }
+    finally { setBusy(false); }
+  }
+  async function del(e: React.MouseEvent) {
+    e.stopPropagation();
+    if (!confirm('Удалить задачу?')) return;
+    await deleteTask(task.id);
+  }
+  return (
+    <div onClick={()=>onOpen(task)}
+         className="group flex items-start gap-3 p-3 rounded-2xl bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 cursor-pointer hover:border-neutral-300 dark:hover:border-neutral-700 transition">
+      <button onClick={toggle} disabled={busy}
+              className={`mt-0.5 w-5 h-5 rounded-full border-2 flex items-center justify-center shrink-0 ${
+                done ? 'bg-blue-500 border-blue-500' : 'border-neutral-300 dark:border-neutral-600'
+              }`}>
+        {done && <Check size={12} className="text-white"/>}
+      </button>
+      <div className="flex-1 min-w-0">
+        <div className={`text-[15px] ${done?'line-through text-neutral-400':''}`}>{task.title}</div>
+        <div className="flex flex-wrap gap-2 mt-1 text-xs text-neutral-500">
+          {task.due_date && <span className="flex items-center gap-1"><Calendar size={12}/>{format(new Date(task.due_date+'T00:00:00'),'d MMM',{locale:ru})}</span>}
+          {task.due_time && <span className="flex items-center gap-1"><Clock size={12}/>{task.due_time.slice(0,5)}</span>}
+          {done && completedBy && <span className="text-emerald-600">✓ {completedBy.display_name}</span>}
+        </div>
+      </div>
+      <button onClick={del} className="opacity-0 group-hover:opacity-100 text-neutral-400 hover:text-red-500">
+        <Trash2 size={16}/>
+      </button>
+    </div>
+  );
+}
+
+export function TaskModal({ task, onClose, userId, members, lists }: {
+  task: Task; onClose: ()=>void; userId: string; members: Profile[]; lists: TaskList[];
+}) {
+  const [editing, setEditing] = useState(task);
+  const [comments, setComments] = useState<Comment[]>([]);
+  const [newComment, setNewComment] = useState('');
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    let live = true;
+    async function load() {
+      const { data } = await supabase.from('comments').select('*').eq('task_id', task.id).order('created_at');
+      if (live) setComments(data ?? []);
+    }
+    load();
+    const ch = supabase.channel('c:'+task.id)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'comments', filter: `task_id=eq.${task.id}` }, load)
+      .subscribe();
+    return () => { live = false; ch.unsubscribe(); };
+  }, [task.id]);
+
+  async function save() {
+    setSaving(true);
+    await updateTask(task.id, {
+      title: editing.title, description: editing.description,
+      due_date: editing.due_date, due_time: editing.due_time,
+      priority: editing.priority, assigned_to: editing.assigned_to,
+      list_id: editing.list_id
+    }, userId, task.workspace_id);
+    setSaving(false); onClose();
+  }
+  async function post() {
+    if (!newComment.trim()) return;
+    await supabase.from('comments').insert({ task_id: task.id, user_id: userId, content: newComment.trim() });
+    setNewComment('');
+  }
+  function toggleAssignee(uid: string) {
+    setEditing(e => ({ ...e, assigned_to: e.assigned_to.includes(uid)
+      ? e.assigned_to.filter(x=>x!==uid) : [...e.assigned_to, uid] }));
+  }
+
+  return (
+    <div className="fixed inset-0 bg-black/40 z-50 flex items-end sm:items-center justify-center" onClick={onClose}>
+      <div onClick={e=>e.stopPropagation()}
+           className="w-full sm:max-w-lg max-h-[90vh] overflow-y-auto bg-white dark:bg-neutral-900 rounded-t-2xl sm:rounded-2xl p-4">
+        <div className="flex items-center justify-between mb-3">
+          <h2 className="text-lg font-semibold">Задача</h2>
+          <button onClick={onClose}><X size={20}/></button>
+        </div>
+        <input value={editing.title} onChange={e=>setEditing({...editing, title: e.target.value})}
+               className="w-full text-lg font-medium px-3 py-2 rounded-xl border bg-transparent mb-3" />
+        <textarea value={editing.description ?? ''} onChange={e=>setEditing({...editing, description: e.target.value})}
+                  placeholder="Описание" rows={3}
+                  className="w-full px-3 py-2 rounded-xl border bg-transparent mb-3 text-sm" />
+        <div className="grid grid-cols-2 gap-2 mb-3">
+          <input type="date" value={editing.due_date ?? ''} onChange={e=>setEditing({...editing, due_date: e.target.value||null})}
+                 className="px-3 py-2 rounded-xl border bg-transparent text-sm" />
+          <input type="time" value={editing.due_time ?? ''} onChange={e=>setEditing({...editing, due_time: e.target.value||null})}
+                 className="px-3 py-2 rounded-xl border bg-transparent text-sm" />
+        </div>
+        <div className="mb-3">
+          <div className="text-xs text-neutral-500 mb-1">Ответственные</div>
+          <div className="flex flex-wrap gap-2">
+            {members.map(m => (
+              <button key={m.id} onClick={()=>toggleAssignee(m.id)}
+                      className={`px-3 py-1.5 rounded-full text-sm border ${editing.assigned_to.includes(m.id)?'bg-blue-500 text-white border-blue-500':'border-neutral-300 dark:border-neutral-700'}`}>
+                {m.display_name || 'Без имени'}
+              </button>
+            ))}
+          </div>
+        </div>
+        <div className="mb-3">
+          <select value={editing.list_id ?? ''} onChange={e=>setEditing({...editing, list_id: e.target.value||null})}
+                  className="w-full px-3 py-2 rounded-xl border bg-transparent text-sm dark:bg-neutral-900">
+            <option value="">Без списка</option>
+            {lists.map(l => <option key={l.id} value={l.id}>{l.title}</option>)}
+          </select>
+        </div>
+        <button disabled={saving} onClick={save}
+                className="w-full py-2 rounded-xl bg-blue-500 text-white font-medium disabled:opacity-50 mb-4">
+          {saving ? 'Сохраняем…' : 'Сохранить'}
+        </button>
+        <div>
+          <h3 className="text-sm font-medium mb-2">Обсуждение</h3>
+          <div className="space-y-2 mb-2">
+            {comments.map(c => {
+              const author = members.find(m => m.id === c.user_id);
+              return (
+                <div key={c.id} className="p-2 rounded-xl bg-neutral-100 dark:bg-neutral-800">
+                  <div className="text-xs text-neutral-500 mb-1">
+                    {author?.display_name ?? 'Пользователь'} • {format(new Date(c.created_at),'d MMM HH:mm',{locale:ru})}
+                  </div>
+                  <div className="text-sm">{c.content}</div>
+                </div>
+              );
+            })}
+            {comments.length === 0 && <p className="text-xs text-neutral-500">Пока нет комментариев</p>}
+          </div>
+          <div className="flex gap-2">
+            <input value={newComment} onChange={e=>setNewComment(e.target.value)}
+                   onKeyDown={e=>e.key==='Enter' && post()}
+                   placeholder="Написать комментарий…"
+                   className="flex-1 px-3 py-2 rounded-xl border bg-transparent text-sm" />
+            <button onClick={post} className="px-3 rounded-xl bg-blue-500 text-white"><Send size={16}/></button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+export function CalendarView({ tasks, lists }: { tasks: Task[]; lists: TaskList[] }) {
+  const [month, setMonth] = useState(new Date());
+  const listColor = (id: string|null) => lists.find(l=>l.id===id)?.color ?? '#0a84ff';
+  const start = new Date(month.getFullYear(), month.getMonth(), 1);
+  const startWeekday = (start.getDay() + 6) % 7;
+  const gridStart = new Date(start); gridStart.setDate(start.getDate() - startWeekday);
+  const days: Date[] = [];
+  for (let i = 0; i < 42; i++) {
+    const d = new Date(gridStart); d.setDate(gridStart.getDate() + i); days.push(d);
+  }
+  const dayTasks = (d: Date) => tasks.filter(t =>
+    t.due_date && t.due_date === d.toISOString().slice(0,10));
+  const isToday = (d: Date) => d.toDateString() === new Date().toDateString();
+
+  return (
+    <div>
+      <div className="flex items-center justify-between mb-4">
+        <div className="flex items-center gap-2">
+          <button onClick={()=>setMonth(new Date(month.getFullYear(), month.getMonth()-1, 1))} className="p-1.5 rounded-lg hover:bg-neutral-100 dark:hover:bg-neutral-800"><ChevronLeft size={18}/></button>
+          <span className="font-medium">{month.toLocaleDateString('ru-RU',{month:'long',year:'numeric'})}</span>
+          <button onClick={()=>setMonth(new Date(month.getFullYear(), month.getMonth()+1, 1))} className="p-1.5 rounded-lg hover:bg-neutral-100 dark:hover:bg-neutral-800"><ChevronRight size={18}/></button>
+        </div>
+      </div>
+      <div className="grid grid-cols-7 gap-1 text-xs text-neutral-500 mb-1">
+        {['Пн','Вт','Ср','Чт','Пт','Сб','Вс'].map(d => <div key={d} className="text-center">{d}</div>)}
+      </div>
+      <div className="grid grid-cols-7 gap-1">
+        {days.map(d => {
+          const dt = dayTasks(d);
+          const inMonth = d.getMonth() === month.getMonth();
+          return (
+            <div key={d.toISOString()}
+                 className={`min-h-[72px] p-1 rounded-xl border border-neutral-200 dark:border-neutral-800 ${inMonth?'bg-white dark:bg-neutral-900':'bg-neutral-50 dark:bg-neutral-950 opacity-50'}`}>
+              <div className={`text-xs mb-0.5 ${isToday(d)?'font-bold text-blue-500':''}`}>{d.getDate()}</div>
+              <div className="space-y-0.5">
+                {dt.slice(0,3).map(t => (
+                  <div key={t.id} className="text-[10px] truncate px-1 py-0.5 rounded text-white"
+                       style={{ backgroundColor: listColor(t.list_id) }}>
+                    {t.due_time ? t.due_time.slice(0,5)+' ' : ''}{t.title}
+                  </div>
+                ))}
+                {dt.length > 3 && <div className="text-[10px] text-neutral-500">+{dt.length-3}</div>}
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
